@@ -63,10 +63,12 @@ export class Indexer {
       this.config.allowlistContractId,
       this.config.denylistContractId,
       this.config.jurisdictionContractId,
+      this.config.aggregatorContractId,
+      this.config.policyEngineContractId,
     ].filter(Boolean);
 
     if (contractIds.length === 0) {
-      console.warn("No contract IDs configured, skipping poll.");
+      console.warn("No contract IDs configured (ALLOWLIST_CONTRACT_ID, DENYLIST_CONTRACT_ID, JURISDICTION_CONTRACT_ID, AGGREGATOR_CONTRACT_ID, POLICY_ENGINE_CONTRACT_ID), skipping poll.");
       return;
     }
 

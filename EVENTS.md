@@ -154,6 +154,88 @@ data   : { "code": <String> }
 
 ---
 
+### `compliance-aggregator`
+
+Configuration events emitted when the aggregator's admin or registered
+primitive contracts are set or replaced.
+
+#### `AdminSet`
+
+Emitted during `initialize` and whenever `set_admin` is called successfully.
+
+```
+topics : ["admin_set", <admin: Address>]
+data   : {}
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `admin` | `Address` | topic | The new admin address |
+
+#### `DenylistGateSet`
+
+Emitted during `initialize` (if a gate address is provided) and whenever
+`set_denylist_gate` is called successfully.
+
+```
+topics : ["denylist_gate_set", <gate: Address>]
+data   : {}
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `gate` | `Address` | topic | Address of the registered `denylist-gate` contract |
+
+#### `JurisdictionFlagSet`
+
+Emitted during `initialize` (if a flag address is provided) and whenever
+`set_jurisdiction_flag` is called successfully.
+
+```
+topics : ["jurisdiction_flag_set", <flag: Address>]
+data   : {}
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `flag` | `Address` | topic | Address of the registered `jurisdiction-flag` contract |
+
+---
+
+### `policy-engine`
+
+#### `PolicyResult`
+
+Emitted by `evaluate` on every invocation, regardless of the pass/fail
+outcome. This guarantees an auditable on-chain record of every policy
+decision — including those that pass — without relying on error events
+(which are discarded on transaction revert).
+
+```
+topics : ["policy_result", <passed: Bool>]
+data   : { "from": <Address>, "to": <Address> }
+```
+
+| Field | Type | Placement | Description |
+|---|---|---|---|
+| `passed` | `bool` | topic | `true` if the policy passed for both parties, `false` otherwise |
+| `from` | `Address` | data | Sender address that was evaluated |
+| `to` | `Address` | data | Recipient address that was evaluated |
+
+> **Note — Bool topic**: `PolicyResult` uses a `bool` as its second topic
+> rather than an address. This lets indexers filter directly by outcome
+> (`passed = true/false`) using Soroban's topic-indexed log bloom. The
+> `from` and `to` addresses are placed in the data map because the primary
+> filter key for compliance tooling is the pass/fail outcome, not the
+> individual parties.
+>
+> **Indexer storage note**: the indexer stores the `passed` value as the
+> string `"true"` or `"false"` in the `jurisdiction` column of the `events`
+> table (a generic string-payload field), and the `from`/`to` addresses in
+> the `address` and `address_to` columns respectively.
+
+---
+
 ## Cross-contract event ordering guarantees
 
 There are none. Each contract emits events only for its own state changes.
@@ -170,7 +252,16 @@ To subscribe to all compliance events in this repo, index by:
 1. **Contract address** — each deployed instance has a fixed address.
 2. **First topic (event name symbol)** — use the table above; all event
    names are stable across versions of these contracts.
-3. **Second topic (address)** — available on every event; lets you filter
-   to all events touching a given user address across event types.
+3. **Second topic (address)** — available on every event except
+   `policy_result`; lets you filter to all events touching a given user
+   address across event types.
 
-For `Blocked` events, a third topic (`to` address) is also available.
+For `blocked` events, a third topic (`to` address) is also available.
+
+For `policy_result` events, the second topic is a `Bool` (pass/fail
+outcome) rather than an address. The `from` and `to` addresses are in the
+data map under the keys `"from"` and `"to"`.
+
+The `compliance-aggregator` configuration events (`admin_set`,
+`denylist_gate_set`, `jurisdiction_flag_set`) carry the newly configured
+contract/admin address as the second topic and have no data payload.

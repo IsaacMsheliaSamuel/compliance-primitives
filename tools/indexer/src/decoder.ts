@@ -4,18 +4,29 @@
  *
  * Soroban #[contractevent] structs with #[topic] fields are published as
  * a topic array where:
- *   topic[0]  = ScVal::Symbol — the event name (e.g. "AllowAdd")
+ *   topic[0]  = ScVal::Symbol — the event name (snake_case of the struct name)
  *   topic[1+] = the fields annotated #[topic] in declaration order
- *   data      = ScVal — struct-value encoding of any non-topic fields
+ *   data      = ScVal — Map encoding of any non-topic fields
  *
- * For the five event types in this repo:
+ * Primitive contracts (allowlist-token, denylist-gate, jurisdiction-flag):
  *
- *   AllowAdd        topics: [Symbol("AllowAdd"), Address]          data: Void
- *   AllowRemove     topics: [Symbol("AllowRemove"), Address]        data: Void
- *   Blocked         topics: [Symbol("Blocked"), Address, Address]   data: I128
- *   DenyAdd         topics: [Symbol("DenyAdd"), Address]            data: Void
- *   DenyRemove      topics: [Symbol("DenyRemove"), Address]         data: Void
- *   JurisdictionSet topics: [Symbol("JurisdictionSet"), Address]    data: String(code)
+ *   allow_add         topics: [Symbol("allow_add"), Address]           data: Void
+ *   allow_remove      topics: [Symbol("allow_remove"), Address]         data: Void
+ *   blocked           topics: [Symbol("blocked"), Address, Address]     data: Map{amount: I128}
+ *   deny_add          topics: [Symbol("deny_add"), Address]             data: Void
+ *   deny_remove       topics: [Symbol("deny_remove"), Address]          data: Void
+ *   jurisdiction_set  topics: [Symbol("jurisdiction_set"), Address]     data: Map{code: String}
+ *
+ * compliance-aggregator:
+ *
+ *   admin_set            topics: [Symbol("admin_set"), Address]         data: Void
+ *   denylist_gate_set    topics: [Symbol("denylist_gate_set"), Address] data: Void
+ *   jurisdiction_flag_set topics: [Symbol("jurisdiction_flag_set"), Address] data: Void
+ *
+ * policy-engine:
+ *
+ *   policy_result  topics: [Symbol("policy_result"), Bool(passed)]
+ *                  data:   Map{from: Address, to: Address}
  *
  * We parse XDR manually using DataView — no external XDR lib — because the
  * values we need are simple enough and we want zero extra dependencies.
@@ -128,17 +139,24 @@ class XdrReader {
 
 type ScVal =
   | { type: "Void" }
+  | { type: "Bool"; value: boolean }
   | { type: "Symbol"; value: string }
   | { type: "String"; value: string }
   | { type: "Address"; value: string }
   | { type: "I128"; value: bigint }
   | { type: "U32"; value: number }
   | { type: "Vec"; value: ScVal[] }
+  | { type: "Map"; entries: Array<{ key: ScVal; val: ScVal }> }
   | { type: "Other"; discriminant: number };
 
 function decodeScVal(r: XdrReader): ScVal {
   const disc = r.readU32();
   switch (disc) {
+    case ScType.Bool: {
+      const value = r.readU32() !== 0;
+      return { type: "Bool", value };
+    }
+
     case ScType.Void:
       return { type: "Void" };
 
@@ -185,6 +203,20 @@ function decodeScVal(r: XdrReader): ScVal {
       const items: ScVal[] = [];
       for (let i = 0; i < len; i++) items.push(decodeScVal(r));
       return { type: "Vec", value: items };
+    }
+
+    case ScType.Map: {
+      // nullable union: discriminant 1 = Some, 0 = None
+      const present = r.readU32();
+      if (!present) return { type: "Map", entries: [] };
+      const len = r.readU32();
+      const entries: Array<{ key: ScVal; val: ScVal }> = [];
+      for (let i = 0; i < len; i++) {
+        const key = decodeScVal(r);
+        const val = decodeScVal(r);
+        entries.push({ key, val });
+      }
+      return { type: "Map", entries };
     }
 
     default:
@@ -254,20 +286,43 @@ function base32Encode(data: Uint8Array): string {
 // ─── Event decoding ───────────────────────────────────────────────────────────
 
 const KNOWN_EVENTS = new Set([
-  "AllowAdd",
-  "AllowRemove",
-  "Blocked",
-  "DenyAdd",
-  "DenyRemove",
-  "JurisdictionSet",
+  // allowlist-token
+  "allow_add",
+  "allow_remove",
+  "blocked",
+  // denylist-gate
+  "deny_add",
+  "deny_remove",
+  // jurisdiction-flag
+  "jurisdiction_set",
+  // compliance-aggregator
+  "admin_set",
+  "denylist_gate_set",
+  "jurisdiction_flag_set",
+  // policy-engine
+  "policy_result",
 ]);
+
+/**
+ * Helper: look up a value by Symbol key in an ScVal Map.
+ * Returns undefined if the key is not found or the data is not a Map.
+ */
+function mapGet(data: ScVal, key: string): ScVal | undefined {
+  if (data.type !== "Map") return undefined;
+  for (const entry of data.entries) {
+    if (entry.key.type === "Symbol" && entry.key.value === key) {
+      return entry.val;
+    }
+  }
+  return undefined;
+}
 
 export function decodeEvent(
   raw: RawSorobanEvent
 ): RawEvent | null {
   try {
     // topics is an array of base64 XDR ScVal strings
-    if (!raw.topic || raw.topic.length < 2) return null;
+    if (!raw.topic || raw.topic.length < 1) return null;
 
     const topics = raw.topic.map((t) => decodeScVal(new XdrReader(base64ToBytes(t))));
 
@@ -277,35 +332,70 @@ export function decodeEvent(
     const eventType = nameVal.value;
     if (!KNOWN_EVENTS.has(eventType)) return null;
 
-    // topics[1] is always the primary address
-    const addrVal = topics[1];
-    if (addrVal.type !== "Address") return null;
-    const address = addrVal.value;
-
-    let addressTo: string | null = null;
-    let amount: string | null = null;
-    let jurisdiction: string | null = null;
-
-    // Decode data field
+    // Decode data field (may be Void or a Map)
     const dataVal =
       raw.value
         ? decodeScVal(new XdrReader(base64ToBytes(raw.value)))
         : { type: "Void" as const };
 
-    if (eventType === "Blocked") {
-      // topics[2] = to address
-      const toVal = topics[2];
-      if (toVal?.type === "Address") addressTo = toVal.value;
-      if (dataVal.type === "I128") amount = dataVal.value.toString();
-    }
-
-    if (eventType === "JurisdictionSet") {
-      if (dataVal.type === "String") jurisdiction = dataVal.value;
-    }
-
     const timestamp = raw.ledgerClosedAt
       ? Math.floor(new Date(raw.ledgerClosedAt).getTime() / 1000)
       : null;
+
+    let address: string | null = null;
+    let addressTo: string | null = null;
+    let amount: string | null = null;
+    let jurisdiction: string | null = null;
+
+    // ── Primitive contract events ──────────────────────────────────────────
+
+    if (
+      eventType === "allow_add" ||
+      eventType === "allow_remove" ||
+      eventType === "deny_add" ||
+      eventType === "deny_remove"
+    ) {
+      // topics[1] = primary address
+      if (!topics[1] || topics[1].type !== "Address") return null;
+      address = topics[1].value;
+    } else if (eventType === "blocked") {
+      // topics[1] = from, topics[2] = to, data = Map{amount: I128}
+      if (!topics[1] || topics[1].type !== "Address") return null;
+      address = topics[1].value;
+      if (topics[2]?.type === "Address") addressTo = topics[2].value;
+      const amountVal = mapGet(dataVal, "amount");
+      if (amountVal?.type === "I128") amount = amountVal.value.toString();
+    } else if (eventType === "jurisdiction_set") {
+      // topics[1] = address, data = Map{code: String}
+      if (!topics[1] || topics[1].type !== "Address") return null;
+      address = topics[1].value;
+      const codeVal = mapGet(dataVal, "code");
+      if (codeVal?.type === "String") jurisdiction = codeVal.value;
+
+    // ── compliance-aggregator events ───────────────────────────────────────
+
+    } else if (
+      eventType === "admin_set" ||
+      eventType === "denylist_gate_set" ||
+      eventType === "jurisdiction_flag_set"
+    ) {
+      // topics[1] = the configured address (admin / gate / flag)
+      if (!topics[1] || topics[1].type !== "Address") return null;
+      address = topics[1].value;
+
+    // ── policy-engine events ───────────────────────────────────────────────
+
+    } else if (eventType === "policy_result") {
+      // topics[1] = passed (Bool), data = Map{from: Address, to: Address}
+      if (!topics[1] || topics[1].type !== "Bool") return null;
+      // Store the pass/fail outcome in the `jurisdiction` column (repurposed
+      // as a generic string payload field) for queryability.
+      jurisdiction = topics[1].value ? "true" : "false";
+      const fromVal = mapGet(dataVal, "from");
+      const toVal = mapGet(dataVal, "to");
+      if (fromVal?.type === "Address") address = fromVal.value;
+      if (toVal?.type === "Address") addressTo = toVal.value;
+    }
 
     return {
       ledgerSequence: raw.ledger,
